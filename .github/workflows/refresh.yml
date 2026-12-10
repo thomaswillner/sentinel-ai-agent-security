@@ -97,13 +97,21 @@ jobs:
             const today = new Date().toISOString().slice(0, 10);
             const { data } = await github.rest.issues.listForRepo({
               owner: context.repo.owner, repo: context.repo.repo,
-              state: 'open', labels: 'drift',
+              state: 'open', labels: 'drift', per_page: 100,
             });
             const title = `Drift detected ${today}`;
-            if (data.some(i => i.title === title)) return;
+            const body = "The sweep found documentation drift. Review and update the model.\n\n```\n"
+                         + log + "\n```";
+            // One rolling issue: refresh the open drift issue instead of opening a new one each day.
+            const open = data.find(i => i.title.startsWith('Drift detected'));
+            if (open) {
+              await github.rest.issues.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: open.number, title, body,
+              });
+              return;
+            }
             await github.rest.issues.create({
-              owner: context.repo.owner, repo: context.repo.repo, title,
-              body: "The sweep found documentation drift. Review and update the model.\n\n```\n"
-                    + log + "\n```",
+              owner: context.repo.owner, repo: context.repo.repo, title, body,
               labels: ['drift'],
             });
