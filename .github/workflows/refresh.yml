@@ -5,24 +5,26 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  pages: write
-  id-token: write
-  issues: write
+permissions: {}
 
 concurrency:
+  # Serialize updates to the one rolling drift issue across all triggers.
   group: refresh
   cancel-in-progress: false
 
 jobs:
   refresh:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - name: System renderers
@@ -36,9 +38,14 @@ jobs:
       - name: Sweep Microsoft sources
         id: sweep
         run: |
+          # Keep the new measurement out of the reviewed Pages build.
+          out="$RUNNER_TEMP/reconciliation.json"
           set +e
-          python3 -m sasb.reconcile 2>&1 | tee sweep.log
-          echo "code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          python3 -m sasb.reconcile --out "$out" 2>&1 | tee sweep.log
+          results=("${PIPESTATUS[@]}")
+          set -e
+          test "${results[1]}" -eq 0
+          echo "code=${results[0]}" >> "$GITHUB_OUTPUT"
 
       # Fail closed on ANY code that is not an enumerated success. Gating only
       # on the codes the author thought of meant an unhandled exception (exit 1)
@@ -73,37 +80,72 @@ jobs:
           shasum -a 256 dist/index.html dist/*.svg | sort > /tmp/b
           diff /tmp/a /tmp/b && echo "byte-identical"
 
-      - name: Commit refreshed state
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/
-          git diff --cached --quiet || git commit -m "chore: refresh reconciliation"
-          git push || true
-
-      - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with: { path: dist }
-      - id: deploy
-        uses: actions/deploy-pages@v4
 
-      - name: Open an issue when drift needs review
-        if: steps.sweep.outputs.code == '2'
+      - name: Validate the proposed state separately from the Pages build
+        id: candidate
+        if: github.event_name != 'push'
+        run: |
+          cp "$RUNNER_TEMP/reconciliation.json" state/reconciliation.json
+          pytest -q
+          python3 -m sasb.gates.links
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'push'
+        with:
+          name: proposal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reconciliation.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Report drift or a failed refresh gate
+        if: >-
+          !cancelled() && (failure() || steps.sweep.outputs.code == '2')
+        env:
+          SWEEP_CODE: ${{ steps.sweep.outputs.code }}
+          FAILED: ${{ job.status == 'failure' }}
+          PHASE: ${{ steps.candidate.outcome == 'failure' && 'Proposed state validation' || 'Refresh' }}
         uses: actions/github-script@v7
         with:
           script: |
-            const fs = require('fs');
-            const log = fs.readFileSync('sweep.log', 'utf8');
+            const drift = process.env.SWEEP_CODE === '2';
+            const prefix = drift ? 'Drift detected' : 'Refresh failed';
+            const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`;
+            let body = process.env.FAILED === 'true'
+              ? `${process.env.PHASE} failed. [Check the workflow run](${run}).` : '';
+            if (drift) {
+              const log = require('fs').readFileSync('sweep.log', 'utf8');
+              body += "\n\nThe sweep found documentation drift. Review and update the model.\n\n```\n"
+                    + log + "\n```";
+            }
+            if (['3', '4'].includes(process.env.SWEEP_CODE)) {
+              const fs = require('fs');
+              const file = `${process.env.RUNNER_TEMP}/reconciliation.json`;
+              try {
+                const before = JSON.parse(fs.readFileSync('state/reconciliation.json', 'utf8'));
+                if (fs.existsSync(file)) {
+                  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+                  const prior = new Map(before.entities.map(row => [row.id, row.verdict]));
+                  const failed = after.entities.filter(row => ['NOT_FOUND', 'UNREACHABLE'].includes(row.verdict));
+                  const changes = failed.map(row => `${row.id}  ${prior.get(row.id) ?? 'NEW'} -> ${row.verdict}`);
+                  if (changes.length) body += "\n\n```\n" + changes.join("\n") + "\n```";
+                } else if (process.env.SWEEP_CODE === '3') {
+                  // Only the article check can exit 3 before writing a measurement.
+                  body += `\n\nArticle ${before.article.message_id}  ${before.checked_at} -> UNREACHABLE`;
+                }
+              } catch {
+                body += "\n\nCould not compare the two measurements.";
+              }
+            }
             const today = new Date().toISOString().slice(0, 10);
             const { data } = await github.rest.issues.listForRepo({
               owner: context.repo.owner, repo: context.repo.repo,
               state: 'open', labels: 'drift', per_page: 100,
             });
-            const title = `Drift detected ${today}`;
-            const body = "The sweep found documentation drift. Review and update the model.\n\n```\n"
-                         + log + "\n```";
-            // One rolling issue: refresh the open drift issue instead of opening a new one each day.
-            const open = data.find(i => i.title.startsWith('Drift detected'));
+            const title = `${prefix} ${today}`;
+            // Keep a failure without a measurement from overwriting the rolling drift report.
+            const open = data.find(i => !i.pull_request && i.title.startsWith(prefix));
             if (open) {
               await github.rest.issues.update({
                 owner: context.repo.owner, repo: context.repo.repo,
@@ -115,3 +157,62 @@ jobs:
               owner: context.repo.owner, repo: context.repo.repo, title, body,
               labels: ['drift'],
             });
+
+  propose:
+    needs: refresh
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proposal-${{ needs.refresh.outputs.attempt }}
+          path: state
+      - name: Propose reviewed refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          file=state/reconciliation.json
+          if git diff --quiet HEAD -- "$file"; then
+            echo "No refresh needed."
+            exit 0
+          else
+            test "$?" -eq 1
+          fi
+          pending=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and (.head.ref | startswith("automation/refresh-"))) | .html_url')
+          if [[ -n "$pending" ]]; then
+            echo "Preserving refresh under review: $pending"
+            exit 0
+          fi
+          branch="automation/refresh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          title="chore: refresh reconciliation"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --only -m "$title" -- "$file"
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' \
+            push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" \
+            --body "Review the generated change to $file. Approve the workflow runs and check the results before merging."
+
+  deploy:
+    needs: [refresh, propose]
+    if: >-
+      !cancelled() && needs.refresh.result == 'success' &&
+      (github.event_name == 'push' || needs.propose.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - id: deploy
+        uses: actions/deploy-pages@v4

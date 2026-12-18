@@ -15,8 +15,11 @@ Two independent update axes:
 2. **Microsoft reality drifts away from the article** — every named entity is pinned to an
    authoritative `learn.microsoft.com` URL and re-measured on each run.
 
-A daily GitHub Action sweeps both, writes `state/reconciliation.json`, regenerates the page,
-diagrams and exports, and publishes to Pages. Generators never touch the network or the clock,
+Daily and manual runs on `main` sweep both sources, build and test the brief, and propose
+changes to `state/reconciliation.json` in a pull request. A pending refresh stays unchanged
+during review. A maintainer approves the workflow runs and reviews the diff and checks.
+Daily runs, manual runs and pushes to `main` all check live sources and publish only the
+committed snapshot to Pages after the gates pass. Generators never touch the network or the clock,
 so builds are byte-reproducible.
 
 ## Design rules
@@ -31,6 +34,8 @@ so builds are byte-reproducible.
 ## Exit codes
 
 `0` success · `2` drift needs review · `3` inconclusive/unreachable · `4` gate failure
+
+The refresh tests use Bash and Node.js to run the workflow scripts with local fixtures.
 
 ## Layout
 
